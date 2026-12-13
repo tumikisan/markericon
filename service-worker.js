@@ -2,7 +2,9 @@ importScripts('./db.js');
 
   // --- IndexedDBヘルパー関数ここまで ---
 ////index.html や db.js を変更したら、必ず sw.txt の CACHE_NAME のバージョンを上げてください（例: v4.1 → v4.2）。これが更新の引き金となります。
-const CACHE_NAME = 'map-app-cache-v13.4'; 
+// ★ 更新のたびにこのバージョン名を変える（HTML側の APP_VERSION と揃える）
+const APP_VERSION = 'v13.5';
+const CACHE_NAME = `map-app-cache-${APP_VERSION}`;
 
 // ★ オフラインで表示したいファイルのリスト
 const urlsToCache = [
@@ -14,15 +16,13 @@ const urlsToCache = [
 
   // インストール時にキャッシュを作成
   self.addEventListener('install', event => {
-    console.log('Service Worker: Installing...');
+    console.log('Service Worker: Installing...', APP_VERSION);
     event.waitUntil(
       caches.open(CACHE_NAME).then(cache => {
-        // GASのWebアプリでは、動的に生成されるため、
-        // ルートURLだけをキャッシュするのが基本
-        return cache.addAll(urlsToCache);
-      })
+        const requests = urlsToCache.map(url => new Request(url, { cache: 'reload' }));
+      return cache.addAll(requests);
+    })
     );
-    self.skipWaiting(); // ★ 新しいSWをすぐに有効化するおまじない
   });
 
   // 新しいService Workerがアクティブになったら、古いキャッシュを削除
@@ -51,76 +51,76 @@ const urlsToCache = [
     );
   });
 
-  // fetchイベントでリクエストを傍受（キャッシュファースト戦略）
+  // fetchイベント（タイムアウト付き Network First 戦略）
   self.addEventListener('fetch', event => {
-     const { request } = event;
-  const url = new URL(request.url);
+    const { request } = event;
+    const url = new URL(request.url);
 
-  if (request.method !== 'GET') return;
+    if (request.method !== 'GET') return;
 
-  // ★ Google Mapsの通信はService Workerで処理せず、ブラウザ標準に任せる
-  if (url.hostname.includes('googleapis.com') || url.hostname.includes('googleusercontent.com')) {
-	  return; 
-  }
-
-  // アプシェルのリクエスト (Cache First)
-  event.respondWith(
-    caches.match(request, { ignoreSearch: true }).then(cachedResponse => {
-      return cachedResponse || fetch(request);
-    })
-  );
-    /*
-    const requestUrl = new URL(event.request.url);
-    // doPostへのリクエストはキャッシュしない（常にネットワークへ）
-    if (event.request.method === 'POST') {
+    // ★ Google Mapsの通信はService Workerで処理せず、ブラウザ標準に任せる
+    if (url.hostname.includes('googleapis.com') || url.hostname.includes('googleusercontent.com')) {
       return;
     }
 
-    // ★ 地図タイルのリクエストかどうかをURLで判定
-    if (requestUrl.hostname === 'maps.googleapis.com' || requestUrl.hostname.endsWith('.googleusercontent.com')) {
-      
-      // ★ 地図タイルには「Stale-While-Revalidate」戦略が適している
-      event.respondWith(
-        caches.open(MAPS_CACHE_NAME).then(cache => 
-          return cache.match(event.request).then(response => {
-            // 1. まずキャッシュから返す (Stale)
-            const fetchPromise = fetch(event.request).then(networkResponse => {
-              // 2. 裏側でネットワークから新しいものを取得し、キャッシュを更新 (Revalidate)
-              cache.put(event.request, networkResponse.clone());
-              return networkResponse;
-            });
-            // キャッシュにあればそれを返し、なければネットワークの結果を待つ
-            return response || fetchPromise;
-          })
-        )
-      );
-      return; // 地図タイルの処理はここで終了
-    }
+    // このアプリ自身（HTMLやdb.jsなど）のリクエスト
+    if (url.origin === self.location.origin) {
+      event.respondWith((async () => {
+        const cache = await caches.open(CACHE_NAME);
 
-      event.respondWith(
-      caches.match(event.request, { ignoreSearch: true })
-      .then(response => {
-        if (response) {
-          console.log('SW: Serving from cache:', event.request.url);
-          return response; // キャッシュにあればそれを返す
+        // 2.5秒でタイムアウトする設定（微弱電波対策）
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 2500);
+
+        const isAppShell = (url.pathname === new URL('./', self.location).pathname) || url.pathname.endsWith('/index.html');
+        const fallbackKey = isAppShell ? './' : (url.pathname.endsWith('/db.js') ? './db.js' : request);
+
+        try {
+          // 'no-cache' でGitHub Pagesの10分キャッシュを回避し、毎回更新有無を確認
+          const networkResponse = await fetch(request, {
+            cache: 'no-cache',
+            signal: controller.signal
+          });
+          clearTimeout(timer);
+
+          // 正常に取得できたらオフライン用キャッシュを最新で上書き保存
+          if (networkResponse && networkResponse.ok) {
+            cache.put(fallbackKey, networkResponse.clone());
+          }
+          return networkResponse;
+        } catch (err) {
+          clearTimeout(timer);
+          // オフライン、または2.5秒以上かかった時はキャッシュを返す
+          const cachedResponse = await cache.match(request, { ignoreSearch: true })
+            || await cache.match(fallbackKey);
+          if (cachedResponse) return cachedResponse;
+          throw err;
         }
-        console.log('SW: Fetching from network:', event.request.url);
-        // キャッシュになければネットワークから取得
-        return fetch(event.request);
-      })
-    );
-    */
+      })());
+    }
+  });
+
+// HTML側からのバージョン問い合わせ・切り替え指示を受け取る
+  self.addEventListener('message', event => {
+    if (!event.data) return;
+
+    if (event.data.type === 'GET_VERSION') {
+      if (event.ports && event.ports[0]) {
+        event.ports[0].postMessage({ version: APP_VERSION });
+      }
+    } else if (event.data.type === 'SKIP_WAITING') {
+      self.skipWaiting();
+    }
   });
   
 
-  // バックグラウンド同期イベント
+  // バックグラウンド同期イベントsync イベント
   self.addEventListener('sync', event => {
     console.log('Service Worker: Sync event received for tag:', event.tag);
     if (event.tag === 'sync-updates') {
       event.waitUntil(syncUpdates());
     }
   });
-  
 
   // ★★★ 同期処理の実体 ★★★
   async function syncUpdates() {
