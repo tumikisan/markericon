@@ -560,6 +560,20 @@
 	    margin-top: 10px !important;
 	  }
 	}
+
+	/* 更新データ検知時のボタン強調スタイル */
+	#force-reload-button.has-update {
+	  background-color: #ff9800;
+	  color: #ffffff;
+	  font-weight: bold;
+	  animation: pulse-update 2s infinite;
+	}
+	@keyframes pulse-update {
+	  0%   { box-shadow: 0 0 0 0 rgba(255, 152, 0, 0.7); }
+	  70%  { box-shadow: 0 0 0 10px rgba(255, 152, 0, 0); }
+	  100% { box-shadow: 0 0 0 0 rgba(255, 152, 0, 0); }
+	}
+		
 	</style>
   </head>
   <body>
@@ -578,7 +592,7 @@
     
     <div class="bottom-left-container">
         <button id="open-sheet-button" class="bottom-left-btn">印刷用</button>
-        <button id="force-reload-button" class="bottom-left-btn">強制更新</button>
+        <button id="force-reload-button" class="bottom-left-btn">更新確認</button>
     </div>
 
 	<button id="report-error-button" class="bottom-center-button">備考記入</button>
@@ -630,6 +644,7 @@
       const WEB_APP_URL = "__PLACEHOLDER_WEB_APP_URL__";
       const SECRET_TOKEN = "__PLACEHOLDER_SECRET_TOKEN__";
       const YOUR_API_KEY = "__PLACEHOLDER_YOUR_API_KEY__";
+	const APP_VERSION = "v13.5"; // ★ 更新のたびに sw.txt と同じ番号にする+++
 
       let map;
       let initialCenterPosition = null;
@@ -672,11 +687,78 @@
           }
       };
 
-      // ★ Service Workerの登録パスをシンプルに
-        if ('serviceWorker' in navigator) {
-            navigator.serviceWorker.register('./service-worker.js')
-              .then(() => console.log('Service Worker registered'));
-        }
+      let swRegistration = null;
+      let reloadOnControllerChange = false;
+
+      // ボタンの表示を「Ver: v13.5」または「更新あり (v13.6)」にする関数
+      function setUpdateButtonUI(hasUpdate, nextVer = '') {
+          const btn = document.getElementById('force-reload-button');
+          if (!btn) return;
+          if (hasUpdate) {
+              btn.textContent = nextVer ? `更新あり (${nextVer})` : '更新あり';
+              btn.classList.add('has-update');
+          } else {
+              btn.textContent = `Ver: ${APP_VERSION}`;
+              btn.classList.remove('has-update');
+          }
+      }
+      setUpdateButtonUI(false);
+
+      // Service Workerにバージョン名を問い合わせる関数
+      function fetchSwVersion(sw) {
+          return new Promise(resolve => {
+              if (!sw) return resolve(null);
+              const channel = new MessageChannel();
+              const timer = setTimeout(() => resolve(null), 1500);
+              channel.port1.onmessage = e => {
+                  clearTimeout(timer);
+                  resolve(e.data && e.data.version ? e.data.version : null);
+              };
+              sw.postMessage({ type: 'GET_VERSION' }, [channel.port2]);
+          });
+      }
+
+      // 待機中の新SWを検知して、画面とバージョンが違う時だけ通知表示にする
+      async function handleWaitingWorker(reg) {
+          if (!reg || !reg.waiting) return;
+          const nextVer = await fetchSwVersion(reg.waiting);
+
+          if (nextVer && nextVer !== APP_VERSION) {
+              // 古い画面のまま開いている（または開いている間に更新が来た）場合
+              setUpdateButtonUI(true, nextVer);
+          } else {
+              // 画面はすでに最新なので、リロードせず裏のSWだけ静かに揃える
+              reloadOnControllerChange = false;
+              reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+          }
+      }
+
+      if ('serviceWorker' in navigator) {
+          navigator.serviceWorker.addEventListener('controllerchange', () => {
+              if (reloadOnControllerChange) {
+                  reloadOnControllerChange = false;
+                  window.location.reload();
+              }
+          });
+
+          // ★ { updateViaCache: 'none' } でGitHub Pagesの10分キャッシュを回避
+          navigator.serviceWorker.register('./service-worker.js', { updateViaCache: 'none' })
+              .then(reg => {
+                  swRegistration = reg;
+                  handleWaitingWorker(reg);
+
+                  reg.addEventListener('updatefound', () => {
+                      const newWorker = reg.installing;
+                      if (!newWorker) return;
+                      newWorker.addEventListener('statechange', () => {
+                          if (newWorker.state === 'installed') {
+                              handleWaitingWorker(reg);
+                          }
+                      });
+                  });
+              })
+              .catch(err => console.error('Service Worker registration failed:', err));
+      }
 
       function initMap() {
         // IDがURLで指定されていない場合のガード処理
@@ -882,61 +964,49 @@
           const startButton = document.getElementById("start-tracking-button");
           const stopButton = document.getElementById("stop-tracking-button");
 
-           // ★★★ 強制更新ボタンの要素を取得してイベントを追加 ★★★
+           // ★★★ 更新・バージョン表示ボタンの処理 ★★★
           const reloadButton = document.getElementById('force-reload-button');
 
-          reloadButton.addEventListener('click', () => {
-              if (!confirm('アプリケーションを最新バージョンに更新しますか？\n（オフライン中の未送信データは保持されます）')) {
+          reloadButton.addEventListener('click', async () => {
+              const reg = swRegistration || (navigator.serviceWorker ? await navigator.serviceWorker.getRegistration() : null);
+
+              // ケース1：「更新あり (v13.6)」表示の時に押された場合 → 即切り替えてリロード
+              if (reg && reg.waiting) {
+                  if (!confirm('新しいバージョンに更新してページを再読み込みしますか？\n（オフライン中の未送信データは保持されます）')) {
+                      return;
+                  }
+                  reloadButton.disabled = true;
+                  reloadButton.textContent = '更新中...';
+                  reloadOnControllerChange = true;
+                  reg.waiting.postMessage({ type: 'SKIP_WAITING' });
                   return;
               }
 
-              const titleElement = document.getElementById('page-title');
-              titleElement.textContent = '更新を確認中...';
-              reloadButton.disabled = true;
-              reloadButton.textContent = '確認中';
-
-              if ('serviceWorker' in navigator) {
-                  navigator.serviceWorker.getRegistration()
-                      .then(registration => {
-                          if (!registration) {
-                              alert('Service Workerが見つかりません。通常のリロードを行います。');
-                              window.location.reload();
-                              return;
-                          }
-
-                          // サーバー上のservice-worker.jsと比較し、新しいバージョンがあればダウンロード
-                          return registration.update().then(newRegistration => {
-                              // 新しいService Workerがインストール中、またはインストール済みで待機中の場合
-                              if (newRegistration.installing || newRegistration.waiting) {
-                                  alert('新しいバージョンが見つかりました。インストール後にページが自動でリロードされます。');
-                                  
-                                  const sw = newRegistration.installing || newRegistration.waiting;
-
-                                  // 新しいSWが有効化(activated)された瞬間にリロードを実行する
-                                  sw.addEventListener('statechange', (e) => {
-                                      if (e.target.state === 'activated') {
-                                          window.location.reload();
-                                      }
-                                  });
-                              } else {
-                                  // 新しいバージョンが見つからなかった場合
-                                  alert('現在、最新バージョンです。念のためページをリロードします。');
-                                  window.location.reload();
-                              }
-                          });
-                      })
-                      .catch(error => {
-                          console.error('Service Workerの更新に失敗しました:', error);
-                          alert('更新チェックに失敗しました。通常のリロードを試みます。');
-                          window.location.reload();
-                      });
-              } else {
-                  // Service Worker非対応ブラウザの場合
-                  alert('Service Worker非対応のため、通常のリロードを行います。');
-                  window.location.reload();
+              // ケース2：通常時（Ver: v13.5 等）に押された場合 → 手動で最新データへ再読み込み
+              if (!navigator.onLine) {
+                  alert(`現在のバージョン: ${APP_VERSION}\n（オフラインのため確認できません）`);
+                  return;
               }
+
+              if (!confirm(`現在のバージョン: ${APP_VERSION}\n最新の状態へ再読み込みしますか？\n（オフライン中の未送信データは保持されます）`)) {
+                  return;
+              }
+
+              reloadButton.disabled = true;
+              reloadButton.textContent = '更新中...';
+
+              try {
+                  if ('caches' in window) {
+                      const keys = await caches.keys();
+                      await Promise.all(keys.map(k => caches.delete(k)));
+                  }
+                  if (reg) await reg.update();
+              } catch (e) {
+                  console.error('更新処理エラー:', e);
+              }
+              window.location.reload();
           });
-        // ★★★ 強制更新ボタンの要素を取得してイベントを追加 ここまで★★★
+          // ★★★ 更新・バージョン表示ボタンの処理 ここまで ★★★
           resetButton.addEventListener('click', () => {
               if (map && initialCenterPosition) {
                   map.panTo(initialCenterPosition);
@@ -1089,8 +1159,11 @@
               updateNetworkStatusUI('offline');
           });
 
-          // オンラインに復帰した時
+         // オンラインに復帰した時
           window.addEventListener('online', async () => {
+              // 裏で新しいバージョンのSWがないか確認
+              if (swRegistration) swRegistration.update();
+
               // 1. まず「同期中」を表示
               updateNetworkStatusUI('syncing');
               
