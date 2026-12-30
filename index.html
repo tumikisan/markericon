@@ -385,6 +385,11 @@
 	  color: #007BFF;
 	  font-size: calc(var(--marker-font) * 0.8);
 	}
+	/* ★追加: アパートマーカーが拒否の場合のスタイル */
+	.apartment-marker.is-refused {
+	  background-color: #DC3545; /* 通常マーカーの拒否と同じ赤 */
+	  color: #ffffff;            /* 通常マーカーのように黒文字にする場合は #000 */
+	}
 	.autolock-marker {
 	  background-color: white;
 	  color: #6f42c1;
@@ -1595,6 +1600,11 @@
           markerDiv.className = "css-marker apartment-marker";
           const displayText = apartmentData.k + "A"; 
           markerDiv.textContent = displayText;
+
+          // ★追加: アパート行のaqが「拒否」の場合に赤くする
+          if (apartmentData.aq === '拒否') {
+              markerDiv.classList.add('is-refused');
+          }
         
           const marker = createAdvancedMarker(apartmentData, markerDiv, 100);
 
